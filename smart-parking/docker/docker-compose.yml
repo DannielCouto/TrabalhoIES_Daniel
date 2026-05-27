@@ -1,0 +1,154 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15
+    container_name: smart_parking_db
+    environment:
+      POSTGRES_DB: smart_parking
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ../backend/Spring-boot/src/main/resources/db:/docker-entrypoint-initdb.d:ro
+    networks:
+      - smart_parking_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: smart_parking_rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - smart_parking_network
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: smart_parking_backend
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: jdbc:postgresql://db:5432/smart_parking
+      DATABASE_USER: postgres
+      DATABASE_PASSWORD: postgres
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASS: guest
+      RABBITMQ_QUEUE: occupancy_events
+      JWT_SECRET: smartparking-smartparking-smartparking-secret
+      JWT_EXPIRATION_MS: 3600000
+      SERVER_PORT: 8080
+      JPA_SHOW_SQL: 'false'
+      # Enable debug logging for CORS/security to diagnose preflight issues
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB_FILTER_CORSFILTER: DEBUG
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_SECURITY: DEBUG
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB_CORS: DEBUG
+      LOGGING_LEVEL_COM_SMARTPARKING: DEBUG
+    networks:
+      - smart_parking_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  sensors:
+    build:
+      context: ../sensors
+      dockerfile: Dockerfile
+    container_name: smart_parking_sensors
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASS: guest
+      RABBITMQ_QUEUE: occupancy_events
+      SMARTPARKING_API: "http://backend:8080"
+    networks:
+      - smart_parking_network
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../frontend/smart-parking-web
+      dockerfile: Dockerfile
+    container_name: smart_parking_frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      # Client-side code runs in the browser; use host-accessible backend URL
+      NEXT_PUBLIC_API_URL: "http://localhost:8080"
+      NODE_ENV: production
+    networks:
+      - smart_parking_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  timescaledb:
+    image: timescale/timescaledb:2.26.3-pg16
+    container_name: smart_parking_timescaledb
+    environment:
+      POSTGRES_DB: sensors_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5433:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+    networks:
+      - smart_parking_network
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    container_name: smart_parking_mqtt
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    networks:
+      - smart_parking_network
+
+volumes:
+  db_data:
+  rabbitmq_data:
+  timescaledb_data:
+
+networks:
+  smart_parking_network:
+    driver: bridge
